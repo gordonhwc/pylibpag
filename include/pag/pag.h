@@ -1627,7 +1627,9 @@ class PAG_API PAGDecoder {
   /**
    * Reads pixels of the image frame at the given index into the specified memory address. Returns
    * false if failed. Note that caller must ensure that colorType, alphaType, and dstRowBytes stay
-   * the same throughout every reading call. Otherwise, it may return false.
+   * the same throughout every reading call. Otherwise, it may return false. When a frame render
+   * fails, the decoder enters a cooldown and returns false immediately for any frame not yet
+   * cached on disk until the cooldown elapses, instead of re-rendering on every call.
    */
   bool readFrame(int index, void* pixels, size_t rowBytes,
                  ColorType colorType = ColorType::RGBA_8888,
@@ -1636,7 +1638,9 @@ class PAG_API PAGDecoder {
   /**
    * Reads pixels of the image frame at the given index into the specified HardwareBuffer. Returns
    * false if failed. Reading image frames into HardwareBuffer usually has better performance than
-   * reading into memory.
+   * reading into memory. When a frame render fails, the decoder enters a cooldown and returns false
+   * immediately for any frame not yet cached on disk until the cooldown elapses, instead of
+   * re-rendering on every call.
    */
   bool readFrame(int index, HardwareBufferRef hardwareBuffer);
 
@@ -1655,6 +1659,8 @@ class PAG_API PAGDecoder {
   std::shared_ptr<SequenceFile> sequenceFile = nullptr;
   std::shared_ptr<CompositionReader> reader = nullptr;
   std::vector<TimeRange> staticTimeRanges = {};
+  int64_t failedRenderRetryTime = 0;
+  uint32_t failedRenderCount = 0;
   std::function<std::string(PAGDecoder*, std::shared_ptr<PAGComposition>)> cacheKeyGeneratorFun =
       nullptr;
 
@@ -1684,6 +1690,16 @@ class PAG_API PAGDecoder {
  */
 class PAG_API PAGDiskCache {
  public:
+  /**
+   * Sets the disk cache directory. This should be called before any disk cache operations.
+   * If the directory does not exist, it will be created automatically.
+   * Directory changes are ignored while sequence files are open, including files awaiting
+   * asynchronous closure. Release all decoders before switching to a different directory.
+   * @param dir The absolute path of the cache directory. Pass an empty string to use the
+   * platform default cache directory.
+   */
+  static void SetCacheDir(const std::string& dir);
+
   /**
    * Returns the size limit of the disk cache in bytes. The default value is 1 GB.
    */

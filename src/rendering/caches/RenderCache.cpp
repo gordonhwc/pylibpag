@@ -27,6 +27,7 @@
 #include "rendering/renderers/FilterRenderer.h"
 #include "rendering/sequences/SequenceImageProxy.h"
 #include "rendering/sequences/SequenceInfo.h"
+#include "rendering/sequences/SequenceRetryPolicy.h"
 #include "tgfx/core/Clock.h"
 
 namespace pag {
@@ -37,8 +38,6 @@ static constexpr int PURGEABLE_EXPIRED_FRAME = 10;
 static constexpr float SCALE_FACTOR_PRECISION = 0.001f;
 static constexpr float MIPMAP_ENABLED_THRESHOLD = 0.4f;
 static constexpr int64_t DECODING_VISIBLE_DISTANCE = 500000;  // 提前 500ms 开始解码。
-static constexpr int64_t SEQUENCE_RETRY_INITIAL_DELAY = 100000;
-static constexpr int64_t SEQUENCE_RETRY_MAX_DELAY = 2000000;
 
 RenderCache::RenderCache(PAGStage* stage) : _uniqueID(UniqueID::Next()), stage(stage) {
 }
@@ -148,7 +147,7 @@ void RenderCache::checkSequenceDecodeFailure() {
       succeededAssets.insert(item.first);
       continue;
     }
-    if (status != SequenceReadStatus::Failed) {
+    if (status != SequenceReadStatus::Failed && status != SequenceReadStatus::Fallback) {
       continue;
     }
     failedAssets.insert(item.first);
@@ -170,13 +169,18 @@ void RenderCache::checkSequenceDecodeFailure() {
         succeededAssets.insert(item.first);
         continue;
       }
-      if (status != SequenceReadStatus::Failed) {
+      if (status != SequenceReadStatus::Failed && status != SequenceReadStatus::Fallback) {
         continue;
       }
       failedAssets.insert(item.first);
       lastFrameHasSequenceDecodeFailure = true;
       _sequenceCacheInvalidated = true;
-      usage.queue->invalidateFailedRequest(usage.result->requestID, usage.result->targetFrame);
+      if (status == SequenceReadStatus::Failed) {
+        usage.queue->invalidateFailedRequest(usage.result->requestID, usage.result->targetFrame);
+      }
+      // A fallback read keeps its stale image cached in the queue, so the frozen frame can stay
+      // on screen while the sequence is cooling down. getImage() bypasses the same-frame cache
+      // for fallback results, so a recovered decode refreshes the content.
     }
   }
   for (auto assetID : failedAssets) {
@@ -214,6 +218,7 @@ void RenderCache::setSnapshotEnabled(bool value) {
 }
 
 void RenderCache::beginFrame() {
+  ++_frameSerial;
   usedAssets = {};
   usedStaticSequences = {};
   usedSequences = {};
@@ -415,7 +420,10 @@ std::shared_ptr<tgfx::Image> RenderCache::getAssetImage(ID assetID, const ImageP
 
 std::shared_ptr<tgfx::Image> RenderCache::applyAssetMipmaps(ID assetID,
                                                             std::shared_ptr<tgfx::Image> image) {
-  if (image != nullptr && stage->getAssetMinScale(assetID) < MIPMAP_ENABLED_THRESHOLD) {
+  // Texture-backed images wrap host-owned textures (PAGImage.FromTexture). Generating mipmaps on
+  // them is not supported and returns nullptr, which would drop the image and render nothing.
+  if (image != nullptr && !image->isTextureBacked() &&
+      stage->getAssetMinScale(assetID) < MIPMAP_ENABLED_THRESHOLD) {
     image = image->makeMipmapped(true);
   }
   return image;
@@ -541,12 +549,19 @@ void RenderCache::prepareSequenceImage(std::shared_ptr<SequenceInfo> sequence, F
 
 std::shared_ptr<tgfx::Image> RenderCache::getSequenceImage(std::shared_ptr<SequenceInfo> sequence,
                                                            Frame targetFrame) {
-  if (sequence == nullptr || !canRetrySequence(sequence->uniqueID())) {
+  if (sequence == nullptr) {
     return nullptr;
   }
   auto queue = getSequenceImageQueue(sequence, targetFrame);
   if (queue == nullptr) {
     return nullptr;
+  }
+  if (!canRetrySequence(sequence->uniqueID())) {
+    // The sequence is cooling down after decode failures, so no new decoding is scheduled. Keep
+    // displaying the last decoded frame (the queue still holds it from a fallback read) instead
+    // of flashing a transparent frame. canRetrySequence() has already marked this frame as
+    // failed, so the stale content is never persisted into a disk cache.
+    return queue->getCachedImage(targetFrame);
   }
   std::shared_ptr<SequenceReadResult> result = nullptr;
   auto image = queue->getImage(targetFrame, &result);
@@ -656,9 +671,8 @@ bool RenderCache::canRetrySequence(ID uniqueID) {
 
 void RenderCache::recordSequenceFailure(ID uniqueID) {
   auto& state = sequenceFailureStates[uniqueID];
-  auto shift = std::min<uint32_t>(state.consecutiveFailures, 5);
+  auto delay = SequenceRetryDelay(state.consecutiveFailures);
   state.consecutiveFailures++;
-  auto delay = std::min<int64_t>(SEQUENCE_RETRY_INITIAL_DELAY << shift, SEQUENCE_RETRY_MAX_DELAY);
   state.retryAfterTime = tgfx::Clock::Now() + delay;
 }
 
